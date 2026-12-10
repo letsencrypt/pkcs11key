@@ -12,7 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         GO_VERSION:
-          - "oldstable"
           - "stable"
 
     steps:
