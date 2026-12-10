@@ -49,9 +49,21 @@ softhsm2-util --module "${MODULE}" --slot "${SLOT_ASSIGNMENT}" --import ../v4/te
 softhsm2-util --module "${MODULE}" --free --init-token --label entropic_ecdsa --pin 1234 --so-pin 1234 > slot-assignment.txt
 SLOT_ASSIGNMENT=$(sed -n 's/.*to slot \(.\+\)/\1/p' slot-assignment.txt)
 softhsm2-util --module "${MODULE}" --slot "${SLOT_ASSIGNMENT}" --import ../v4/testdata/entropic_ecdsa.key --label entropic_ecdsa_key --pin 1234 --id C0FFEE
+softhsm2-util --module "${MODULE}" --free --init-token --label ml_dsa --pin 1234 --so-pin 1234
 softhsm2-util --module "${MODULE}" --show-slots
 
 go test github.com/letsencrypt/pkcs11key/v4
+
+# Generate ML-DSA keys on a token and sign with them. This is skipped if the
+# module does not support ML-DSA, which SoftHSM 2.6.1 and earlier do not.
+go test github.com/letsencrypt/pkcs11key/v4 \
+  -module ${MODULE} \
+  -test.run TestMLDSAToken \
+  -test.v \
+  -mldsaToken \
+  -pin 1234 \
+  -tokenLabel ml_dsa \
+  -sessions ${SESSIONS:-2}
 
 # Run the benchmark. Arguments: $1: token label, $2: certificate filename
 function bench {

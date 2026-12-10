@@ -5,6 +5,12 @@ The pkcs11key package implements a crypto.Signer interface for a PKCS#11 private
 If you are using Go modules, you should import this with the module-compatible
 path `github.com/letsencrypt/pkcs11key/v4`.
 
+Note: this package currently uses a `replace` directive to depend on a version
+of `github.com/miekg/pkcs11` which has ML-DSA support. Because replace
+directives are only active within top-level modules, not imported packages, you
+MUST include the same replace directive in your own go.mod file to use this
+package. This will be fixed as soon as the relevant support is upstreamed.
+
 # Testing
 
 * You will need to install SoftHSMv2.
