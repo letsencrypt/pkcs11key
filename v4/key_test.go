@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/asn1"
@@ -28,6 +29,13 @@ func init() {
 	ecPoint, err = getECPoint(ecPubKey.(*ecdsa.PublicKey))
 	if err != nil {
 		log.Fatal(err)
+	}
+	for i := range mldsaKeys {
+		privateKey, err := mldsa.GenerateKey(mldsaKeys[i].params)
+		if err != nil {
+			log.Fatal(err)
+		}
+		mldsaKeys[i].publicKey = privateKey.PublicKey()
 	}
 }
 
@@ -68,6 +76,10 @@ func getECPoint(e *ecdsa.PublicKey) ([]byte, error) {
 
 type mockCtx struct {
 	currentSearch []*pkcs11.Attribute
+
+	// The arguments of the last call to SignInit.
+	signMechanism []*pkcs11.Mechanism
+	signKey       pkcs11.ObjectHandle
 }
 
 const sessionHandle = pkcs11.SessionHandle(17)
@@ -88,6 +100,22 @@ var ecOid = []byte{0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07}
 const ecPrivateKeyHandle = pkcs11.ObjectHandle(32)
 const ecPublicKeyHandle = pkcs11.ObjectHandle(33)
 const ecKeyID = byte(0x03)
+
+// An ephemeral ML-DSA public key of each parameter set, generated in init, with
+// the CKA_PARAMETER_SET value that the mocked pkcs11 module has for it.
+var mldsaKeys = []struct {
+	params       mldsa.Parameters
+	parameterSet uint
+	publicKey    *mldsa.PublicKey
+}{
+	{params: mldsa.MLDSA44(), parameterSet: pkcs11.CKP_ML_DSA_44},
+	{params: mldsa.MLDSA65(), parameterSet: pkcs11.CKP_ML_DSA_65},
+	{params: mldsa.MLDSA87(), parameterSet: pkcs11.CKP_ML_DSA_87},
+}
+
+const mldsaPrivateKeyHandle = pkcs11.ObjectHandle(41)
+const mldsaPublicKeyHandle = pkcs11.ObjectHandle(42)
+const mldsaKeyID = byte(0x05)
 
 var slots = []uint{7, 8, 9}
 var tokenInfo = pkcs11.TokenInfo{
@@ -138,6 +166,23 @@ func (c *mockCtx) FindObjects(sh pkcs11.SessionHandle, max int) ([]pkcs11.Object
 	}) {
 		return []pkcs11.ObjectHandle{ecPrivateKeyHandle}, false, nil
 	}
+
+	for _, key := range mldsaKeys {
+		if reflect.DeepEqual(c.currentSearch, []*pkcs11.Attribute{
+			pkcs11.NewAttribute(pkcs11.CKA_CLASS, pkcs11.CKO_PUBLIC_KEY),
+			pkcs11.NewAttribute(pkcs11.CKA_KEY_TYPE, pkcs11.CKK_ML_DSA),
+			pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, key.parameterSet),
+			pkcs11.NewAttribute(pkcs11.CKA_VALUE, key.publicKey.Bytes()),
+		}) {
+			return []pkcs11.ObjectHandle{mldsaPublicKeyHandle}, false, nil
+		}
+	}
+	if reflect.DeepEqual(c.currentSearch, []*pkcs11.Attribute{
+		pkcs11.NewAttribute(pkcs11.CKA_CLASS, pkcs11.CKO_PRIVATE_KEY),
+		pkcs11.NewAttribute(pkcs11.CKA_ID, []byte{mldsaKeyID}),
+	}) {
+		return []pkcs11.ObjectHandle{mldsaPrivateKeyHandle}, false, nil
+	}
 	fmt.Println("unrecognized search:")
 	for _, v := range c.currentSearch {
 		fmt.Printf("  Type: %x, Value: %x\n", v.Type, v.Value)
@@ -184,6 +229,27 @@ func ecPublicKeyAttributes(template []*pkcs11.Attribute) ([]*pkcs11.Attribute, e
 	return output, nil
 }
 
+func mldsaPublicKeyAttributes(template []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
+	var output []*pkcs11.Attribute
+	for _, a := range template {
+		if a.Type == pkcs11.CKA_ID {
+			output = append(output, p11Attribute(a.Type, []byte{mldsaKeyID}))
+		}
+	}
+	return output, nil
+}
+
+func mldsaPrivateKeyAttributes(template []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
+	var output []*pkcs11.Attribute
+	for _, a := range template {
+		// Return CKA_ALWAYS_AUTHENTICATE = 0 (false)
+		if a.Type == pkcs11.CKA_ALWAYS_AUTHENTICATE {
+			output = append(output, p11Attribute(a.Type, []byte{byte(0)}))
+		}
+	}
+	return output, nil
+}
+
 func (c *mockCtx) GetAttributeValue(sh pkcs11.SessionHandle, o pkcs11.ObjectHandle, template []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
 	switch o {
 	case rsaPrivateKeyHandle:
@@ -192,6 +258,10 @@ func (c *mockCtx) GetAttributeValue(sh pkcs11.SessionHandle, o pkcs11.ObjectHand
 		return rsaPublicAttributes(template)
 	case ecPublicKeyHandle:
 		return ecPublicKeyAttributes(template)
+	case mldsaPrivateKeyHandle:
+		return mldsaPrivateKeyAttributes(template)
+	case mldsaPublicKeyHandle:
+		return mldsaPublicKeyAttributes(template)
 	default:
 		return nil, nil
 	}
@@ -222,6 +292,8 @@ func (c *mockCtx) OpenSession(slotID uint, flags uint) (pkcs11.SessionHandle, er
 }
 
 func (c *mockCtx) SignInit(sh pkcs11.SessionHandle, m []*pkcs11.Mechanism, o pkcs11.ObjectHandle) error {
+	c.signMechanism = m
+	c.signKey = o
 	return nil
 }
 
@@ -436,5 +508,173 @@ func TestPKCS11ToRFC5480Signature(t *testing.T) {
 	for i := uint64(0); i < ((1 << 16) - 1); i++ {
 		roundtrip(i)
 		roundtrip(math.MaxUint64 - i - 1)
+	}
+}
+
+func TestSignMLDSA(t *testing.T) {
+	// ML-DSA signs the message itself, which can be of any length.
+	message := []byte("a message which is not the length of any hash function's output")
+
+	testCases := []struct {
+		name string
+		opts crypto.SignerOpts
+	}{
+		{name: "nil", opts: nil},
+		{name: "zero hash", opts: crypto.Hash(0)},
+		{name: "empty mldsa.Options", opts: &mldsa.Options{}},
+		{name: "nil mldsa.Options", opts: (*mldsa.Options)(nil)},
+		{name: "other opts with a zero hash", opts: &rsa.PSSOptions{}},
+	}
+	for _, key := range mldsaKeys {
+		for _, tc := range testCases {
+			t.Run(fmt.Sprintf("%s/%s", key.params, tc.name), func(t *testing.T) {
+				ps := setup(t, key.publicKey)
+				module := ps.module.(*mockCtx)
+
+				pub, ok := ps.Public().(*mldsa.PublicKey)
+				if !ok {
+					t.Fatalf("Attempted to get ML-DSA key from Key, got key of type %T. Expected *mldsa.PublicKey", ps.Public())
+				}
+				if !pub.Equal(key.publicKey) {
+					t.Error("Public returned a different key")
+				}
+
+				// The rand argument is not used.
+				sig, err := ps.Sign(nil, message, tc.opts)
+				if err != nil {
+					t.Fatalf("Failed to sign: %s", err)
+				}
+				// The mock returns its input as the signature, which Sign must
+				// return as it is.
+				if !bytes.Equal(sig, message) {
+					t.Error("ML-DSA signature error")
+				}
+				if module.signKey != mldsaPrivateKeyHandle {
+					t.Errorf("Signed with key handle %d, expected %d", module.signKey, mldsaPrivateKeyHandle)
+				}
+
+				expected := []*pkcs11.Mechanism{pkcs11.NewMechanism(pkcs11.CKM_ML_DSA, nil)}
+				if !reflect.DeepEqual(module.signMechanism, expected) {
+					t.Errorf("Failed to set up mechanism for ML-DSA (got: %+v)", module.signMechanism[0])
+				}
+			})
+		}
+	}
+}
+
+func TestSignMLDSAUnsupportedOpts(t *testing.T) {
+	testCases := []struct {
+		name     string
+		opts     crypto.SignerOpts
+		expected string
+	}{
+		{
+			name:     "mu",
+			opts:     crypto.MLDSAMu,
+			expected: "pkcs11key: signing an ML-DSA μ message representative is not supported",
+		},
+		{
+			name:     "hash",
+			opts:     crypto.SHA256,
+			expected: "pkcs11key: signing a hash with ML-DSA is not supported",
+		},
+		{
+			name:     "other opts with a hash",
+			opts:     &rsa.PSSOptions{Hash: crypto.SHA512},
+			expected: "pkcs11key: signing a hash with ML-DSA is not supported",
+		},
+		{
+			name:     "unknown hash",
+			opts:     crypto.Hash(1000),
+			expected: "pkcs11key: signing a hash with ML-DSA is not supported",
+		},
+		{
+			name:     "context",
+			opts:     &mldsa.Options{Context: "a context"},
+			expected: "pkcs11key: signing with an ML-DSA context string is not supported",
+		},
+	}
+	for _, key := range mldsaKeys {
+		for _, tc := range testCases {
+			t.Run(fmt.Sprintf("%s/%s", key.params, tc.name), func(t *testing.T) {
+				ps := setup(t, key.publicKey)
+				_, err := ps.Sign(rand.Reader, signInput, tc.opts)
+				if err == nil {
+					t.Fatal("Expected error signing with unsupported opts")
+				} else if err.Error() != tc.expected {
+					t.Errorf("Expected error %q, got %q", tc.expected, err)
+				}
+				if ps.module.(*mockCtx).signMechanism != nil {
+					t.Error("Expected no sign operation with unsupported opts")
+				}
+			})
+		}
+	}
+}
+
+func TestInitializeMLDSAKeyNotFound(t *testing.T) {
+	for _, key := range mldsaKeys {
+		privateKey, err := mldsa.GenerateKey(key.params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ps := Key{
+			module:     &mockCtx{},
+			tokenLabel: "token label",
+			pin:        "unused",
+			publicKey:  privateKey.PublicKey(),
+		}
+		err = ps.setup()
+		expectedText := "looking up public key: no objects found"
+		if err == nil {
+			t.Errorf("Expected error looking up nonexistent %s key", key.params)
+		} else if err.Error() != expectedText {
+			t.Errorf("Expected error to contain %q, got %q", expectedText, err)
+		}
+	}
+}
+
+// This is a version of the mock that finds more than one object in every
+// search.
+type mockCtxFindsTooManyObjects struct {
+	mockCtx
+}
+
+func (c *mockCtxFindsTooManyObjects) FindObjects(sh pkcs11.SessionHandle, max int) ([]pkcs11.ObjectHandle, bool, error) {
+	handles, _, err := c.mockCtx.FindObjects(sh, max)
+	return handles, true, err
+}
+
+func TestInitializeMLDSATooManyKeys(t *testing.T) {
+	ps := Key{
+		module:     &mockCtxFindsTooManyObjects{},
+		tokenLabel: "token label",
+		pin:        "unused",
+		publicKey:  mldsaKeys[0].publicKey,
+	}
+	err := ps.setup()
+	expectedText := "looking up public key: too many objects returned from FindObjects"
+	if err == nil {
+		t.Errorf("Expected error looking up a key with more than one match")
+	} else if err.Error() != expectedText {
+		t.Errorf("Expected error to contain %q, got %q", expectedText, err)
+	}
+}
+
+// A public key that is not a pointer is not supported, as for the other key
+// types.
+func TestInitializeMLDSAKeyByValue(t *testing.T) {
+	ps := Key{
+		module:     &mockCtx{},
+		tokenLabel: "token label",
+		pin:        "unused",
+		publicKey:  *mldsaKeys[0].publicKey,
+	}
+	err := ps.setup()
+	expectedText := "looking up public key: unsupported public key of type mldsa.PublicKey"
+	if err == nil {
+		t.Errorf("Expected error looking up a key of an unsupported type")
+	} else if err.Error() != expectedText {
+		t.Errorf("Expected error to contain %q, got %q", expectedText, err)
 	}
 }

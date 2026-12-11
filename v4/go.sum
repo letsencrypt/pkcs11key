@@ -1,2 +1,2 @@
-github.com/miekg/pkcs11 v1.1.2 h1:/VxmeAX5qU6Q3EwafypogwWbYryHFmF2RpkJmw3m4MQ=
-github.com/miekg/pkcs11 v1.1.2/go.mod h1:XsNlhZGX73bx86s2hdc/FuaLm2CPZJemRLMA+WTFxgs=
+github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e h1:BDn89MYva0SThNxZXZ+kuHH4jbB1nrSLPcGbXkYWPLk=
+github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e/go.mod h1:mkQgt/l9Flx/rWMdCzsDUI5NS3B0zCFvdoUqdRLBFxU=
